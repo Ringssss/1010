@@ -68,6 +68,23 @@ GROUPS = collections.OrderedDict([
     ("misses, burst fired in flight", lambda r: miss(r) and bool(r.get("during_bursts"))),
 ] + [(f"misses, {k} on the node", (lambda k: lambda r: miss(r) and k in (r.get("burst_kinds_on_node") or []))(k)) for k in KINDS])
 
+# MaaS-trace replays: request index -> segment, period; emergency bursts from the schedule
+TRACE = None
+if os.path.exists(os.path.join(d, "trace_events.json")):
+    TRACE = json.load(open(os.path.join(d, "trace_events.json")))
+    seg_of, per_of, k = {}, {}, 0
+    for sg in TRACE["segments"]:
+        for _ in sg["requests"]:
+            seg_of[k], per_of[k] = sg["id"], sg["period"]
+            k += 1
+    sch = json.load(open(os.path.join(d, "burst_schedule.json")))["events"]
+    EMER = {e["id"] for e in sch if e.get("emergency")}
+    em = lambda r: bool(set(r.get("bursts") or []) & EMER)
+    for per in sorted({x for v in per_of.values() for x in v.split("+")}):   # "peak+surge" counts for both
+        GROUPS[f"trace: {per} periods, misses"] = (lambda per: lambda r: miss(r) and per in per_of.get(r["i"], "").split("+"))(per)
+    GROUPS["trace: misses during an emergency"] = lambda r: miss(r) and em(r)
+    GROUPS["trace: misses outside emergencies"] = lambda r: miss(r) and not em(r)
+
 out = {"latency_s": {}, "total_s": {}, "kinds": {}, "warm_servable": {}, "tenants": {}, "reaction": {}, "graph": {},
        "integrity": {}}
 md = []
@@ -128,6 +145,41 @@ for sname in req:
         out["cold_bytes"][sname] = st
         md.append(f"| {sname} | {st['mean']:.3f} | {st['p50']:.3f} | {st['p95']:.3f} | {st['max']:.3f} | "
                   f"{st['any']}/{st['n']} | {st['GiB']} |")
+
+if TRACE is not None:
+    # one row per cluster slice: misses mean (total_s), cold activations, ratio to the reference
+    md.append("\n### Per trace slice (cluster x period): misses, total_s mean; cold activations\n")
+    md.append("| slice | requests | misses | " + " | ".join(f"{s} mean / cold" for s in req) +
+              "".join(f" | {b} / {F}" for b in req if b != F) + " |")
+    md.append("|---|---|---|" + "---|" * (2 * len(req) - 1))
+    out["per_slice"] = {}
+    wins = collections.Counter()
+    for sg in TRACE["segments"]:
+        row = {}
+        for sname in req:
+            rs = [r for r in req[sname] if seg_of.get(r["i"]) == sg["id"]]
+            ms = [r for r in rs if miss(r)]
+            row[sname] = {"n": len(rs), "misses": len(ms),
+                          "mean": round(sum(r["total_s"] for r in ms) / len(ms), 3) if ms else None,
+                          "cold": sum(1 for r in ms if "cold" in r["kind"])}
+        out["per_slice"][sg["id"]] = row
+        ref = row.get(F, {}).get("mean")
+        ratios = []
+        for b in req:
+            if b == F:
+                continue
+            m = row[b]["mean"]
+            ratios.append(f"{m / ref:.1f}x" if ref and m else "-")
+            if ref and m and m > ref:
+                wins[b] += 1
+        n0 = row[F]
+        md.append(f"| {sg['id']} | {n0['n']} | {n0['misses']} | " +
+                  " | ".join(f"{row[s]['mean'] if row[s]['mean'] is not None else '-'} / {row[s]['cold']}" for s in req) +
+                  "".join(f" | {x}" for x in ratios) + " |")
+    with_miss = sum(1 for v in out["per_slice"].values() if v.get(F, {}).get("misses"))
+    out["slices_won"] = {b: {"won": wins[b], "of": with_miss} for b in req if b != F}
+    md.append("\nSlices where " + F + " has the lower mean miss time: " +
+              ", ".join(f"vs {b} {wins[b]}/{with_miss}" for b in req if b != F))
 
 md.append("\n### How each request was served\n")
 md.append("| requests | " + " | ".join(req) + " |")

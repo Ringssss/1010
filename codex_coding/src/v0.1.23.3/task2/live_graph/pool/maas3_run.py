@@ -226,6 +226,97 @@ def make_schedule(seed, total, calm, load, amp, series, kinds, ssd_nodes, hbm_gi
     return events
 
 
+def _keys(ev):
+    """Resources a burst event holds (same rule as make_schedule's draw())."""
+    k, node, p = ev["kind"], ev["node"], ev["params"]
+    if k == "dram":
+        return {("dram", node)}
+    if k in ("hbm_idle", "hbm_serve"):
+        return {("card", node, c) for c in p["cards"]} | ({("hbm_serve", node)} if k == "hbm_serve" else set())
+    if k in ("ssd_rd", "ssd_wr"):
+        return {(k, node)}
+    if k == "ib":
+        return {("ib", node, q) for q in p["ports"]}
+    return {("card", node, p["card"])}
+
+
+def make_trace_schedule(segments, seed, load, amp, kinds, ssd_nodes, hbm_gib, dram_min, emergency=True):
+    """Burst schedule of a MaaS-trace replay (maas_slices.py events). Per segment:
+      * regular bursts as in make_schedule, but *aligned* with the cluster's real tenant memory in
+        that block: at request k the arrival rate is load/5 * (0.25 + 1.5 * level_k) and a DRAM
+        burst asks for level_k * amp GiB per NUMA node, level_k = the segment's series at k;
+      * one composite *emergency* at the request where the cluster's tenant memory rose fastest
+        (surge_at): on one node a tenant grabs DRAM on all 8 NUMA nodes (amp each) and saturates two
+        HCA ports from a peer, NVMe reads start there, and a second node loses two serving cards --
+        all at once, in flight (except the card takeover, which is a manager decision).
+    Regular bursts that would hold a resource of the emergency during its window are dropped."""
+    out, off = [], 0
+    nodes = sorted(NODES)
+    for si, seg in enumerate(segments):
+        # NaN windows (a cluster without allocation data in the trace) would make the Poisson
+        # draw loop forever (replay_r01 part1, 2026-11-22): keep finite values, else mid level
+        L = len(seg["requests"])
+        ser = [x for x in (seg.get("series") or []) if isinstance(x, (int, float)) and math.isfinite(x)] or [0.5]
+        rng = random.Random(seed * 1000 + si)
+        w = [(k, KIND_W[k]) for k in KIND_W if k in kinds]
+        evs, active = [], []
+
+        def lvl(k):
+            return ser[min(len(ser) - 1, int(k * len(ser) / max(L, 1)))]
+
+        for k in range(L):
+            active = [(e, ks) for e, ks in active if e > k]
+            for _ in range(_poisson(rng, load / 5.0 * (0.25 + 1.5 * lvl(k)))):
+                for _try in range(8):
+                    kind = rng.choices([x for x, _ in w], weights=[y for _, y in w])[0]
+                    node = rng.choice(nodes)
+                    if kind == "dram":
+                        params = {"numas": sorted(rng.sample(range(8), rng.randint(3, 8))),
+                                  "gib_each": max(dram_min, int(round(lvl(k) * amp))), "level": lvl(k)}
+                    elif kind == "hbm_idle":
+                        node = rng.choice(sorted(IDLE))
+                        params = {"cards": sorted(rng.sample(IDLE[node], rng.randint(1, 2))), "gib": hbm_gib}
+                    elif kind == "hbm_serve":
+                        params = {"cards": sorted(rng.sample(SERVE[node], rng.randint(1, 2))), "gib": hbm_gib}
+                    elif kind in ("ssd_rd", "ssd_wr"):
+                        node = rng.choice(ssd_nodes)
+                        params = {"streams": 4}
+                    elif kind == "ib":
+                        params = {"src": rng.choice([n for n in nodes if n != node]),
+                                  "ports": sorted(rng.sample(range(4), rng.randint(1, 2)))}
+                    else:
+                        params = {"card": rng.choice(SERVE[node])}
+                    ev = {"kind": kind, "node": node, "params": params, "start_req": off + k,
+                          "end_req": off + min(L, k + rng.randint(2, 8)),
+                          "during": rng.random() < 1 / 3 and kind != "hbm_serve", "segment": seg["id"]}
+                    ks = _keys(ev)
+                    if not any(ks & x for _, x in active):
+                        evs.append(ev)
+                        active.append((ev["end_req"] - off, ks))
+                        break
+        if emergency and L >= 4:
+            k = max(1, min(L - 3, int(seg.get("surge_at") or 0)))
+            x, y = rng.sample(nodes, 2)
+            src = rng.choice([n for n in nodes if n != x])
+            em = [{"kind": "dram", "node": x, "params": {"numas": list(range(8)), "gib_each": int(amp), "level": 1.0}},
+                  {"kind": "ib", "node": x, "params": {"src": src, "ports": [0, 1]}},
+                  {"kind": "hbm_serve", "node": y, "params": {"cards": sorted(rng.sample(SERVE[y], 2)), "gib": hbm_gib}}]
+            if x in ssd_nodes:
+                em.append({"kind": "ssd_rd", "node": x, "params": {"streams": 4}})
+            lo, hi = off + k, off + min(L, k + 4)
+            held = set()
+            for e in em:
+                e.update({"start_req": lo, "end_req": hi, "during": e["kind"] != "hbm_serve", "segment": seg["id"],
+                          "emergency": True})
+                held |= _keys(e)
+            evs = [e for e in evs if not (_keys(e) & held and e["start_req"] < hi and e["end_req"] > lo)] + em
+        out += sorted(evs, key=lambda e: (e["start_req"], e["kind"]))
+        off += L
+    for i, e in enumerate(out):
+        e["id"] = f"b{i:04d}"
+    return out
+
+
 def schedule_stats(events, total, calm):
     conc = [sum(1 for e in events if e["start_req"] <= k < e["end_req"]) for k in range(calm, total)]
     return {"events": len(events), "by_kind": dict(collections.Counter(e["kind"] for e in events)),
@@ -1406,13 +1497,26 @@ def summarize(recs):
 
 
 def run(a):
+    trace = None
+    if a.events:
+        trace = json.load(open(a.events))
+        a.catalog, a.calm = "big", 0
+        a.requests = sum(len(sg["requests"]) for sg in trace["segments"])
     apply_catalog(a.catalog)
     os.makedirs(a.out, exist_ok=True)
     # ---- the schedule: one file per out dir, the same for every system that runs into it
-    series, container = tenant_series()
     kinds = [k for k in a.kinds.split(",") if k]
-    sched = make_schedule(a.seed, a.requests, a.calm, a.burst_load, a.amp, series, kinds,
-                          a.ssd_nodes.split(","), a.hbm_gib, a.dram_min)
+    if trace is not None:
+        container = "maas:" + os.path.basename(a.events)
+        sched = make_trace_schedule(trace["segments"], a.seed, a.burst_load, a.amp, kinds, a.ssd_nodes.split(","),
+                                    a.hbm_gib, a.dram_min, emergency=not a.no_emergency)
+        tp = os.path.join(a.out, "trace_events.json")
+        if not os.path.exists(tp):
+            json.dump(trace, open(tp, "w"))
+    else:
+        series, container = tenant_series()
+        sched = make_schedule(a.seed, a.requests, a.calm, a.burst_load, a.amp, series, kinds,
+                              a.ssd_nodes.split(","), a.hbm_gib, a.dram_min)
     blob = json.dumps(sched, sort_keys=True)
     sha = hashlib.sha256(blob.encode()).hexdigest()
     sp = os.path.join(a.out, "burst_schedule.json")
@@ -1500,7 +1604,9 @@ def run(a):
             D.serve(wu, len(wu), lambda i: "warmup", measured=False)
             log(event="warmup_done", resident={n: list(D.active[n]) for n in NODES}, **D.warm_servable())
         n_warm = len(D.recs)
-        served = D.serve(requests(), a.requests, lambda i: "calm" if i < a.calm else "burst", measured=True)
+        reqs = requests() if trace is None else \
+            [(lbl, [tuple(x) for x in apps]) for sg in trace["segments"] for lbl, apps in sg["requests"]]
+        served = D.serve(reqs, a.requests, lambda i: "calm" if i < a.calm else "burst", measured=True)
     finally:
         D.bursts.stop_all()
         for n in NODES:
@@ -1565,6 +1671,9 @@ if __name__ == "__main__":
     ap.add_argument("--stripe-nodes", default="node28,node29,node30", help="disks fluidpool stripes its slow tier over")
     ap.add_argument("--local-frac", default="auto", help="fluidpool: share of a single-home model kept on its home's DRAM")
     ap.add_argument("--janus-plan", choices=["static", "rr", "live"], default="static")
+    ap.add_argument("--events", default="", help="MaaS-trace replay: segments from maas_slices.py events "
+                    "(replaces the LoRA request trace; implies --catalog big and --calm 0)")
+    ap.add_argument("--no-emergency", action="store_true", help="--events: no composite emergency per segment")
     ap.add_argument("--catalog", choices=["base", "big"], default="base",
                     help="big: + 7 byte-distinct 35B/8B variants (VARIANTS), ~1.2 TiB in all")
     ap.add_argument("--relay-policy", choices=["idle", "loose"], default="idle",
